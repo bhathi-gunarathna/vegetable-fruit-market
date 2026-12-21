@@ -189,9 +189,10 @@ class DatabaseBackupService
 
         $hasDataOrSchema = false;
         foreach ($statements as $stmt) {
-            if (preg_match('/^\s*(CREATE\s+DATABASE|DROP\s+DATABASE|USE\s+|GRANT\s+|REVOKE\s+|CREATE\s+USER|ALTER\s+USER|DROP\s+USER)/i', $stmt)) {
+            if (preg_match('/^\s*(CREATE\s+DATABASE|DROP\s+DATABASE|USE\s+|GRANT\s+|REVOKE\s+|CREATE\s+USER|ALTER\s+USER|DROP\s+USER|LOAD\s+DATA|SET\s+GLOBAL|SET\s+PERSIST|INSTALL\s+PLUGIN|UNINSTALL\s+PLUGIN|SHUTDOWN)/i', $stmt)
+                || preg_match('/\b(INTO\s+OUTFILE|INTO\s+DUMPFILE|LOAD_FILE\s*\(|DEFINER\s*=)/i', $stmt)) {
                 throw ValidationException::withMessages([
-                    $errorKey => 'Backup integrity check rejected disallowed server/privilege SQL statement.',
+                    $errorKey => 'Backup integrity check rejected disallowed server/privilege/filesystem SQL statement.',
                 ]);
             }
             if (preg_match('/^\s*(CREATE\s+TABLE|INSERT\s+INTO)/i', $stmt)) {
@@ -365,6 +366,56 @@ class DatabaseBackupService
             }
         }
 
+        // Export triggers
+        $triggers = $pdo->query('SHOW TRIGGERS')->fetchAll(PDO::FETCH_ASSOC);
+        if (!empty($triggers)) {
+            $out[] = 'DELIMITER ;;';
+            foreach ($triggers as $trg) {
+                $trgName = str_replace('`', '``', (string) ($trg['Trigger'] ?? ''));
+                if ($trgName === '') {
+                    continue;
+                }
+                $createTrgRow = $pdo->query("SHOW CREATE TRIGGER `{$trgName}`")->fetch(PDO::FETCH_ASSOC);
+                $createTrgSql = $createTrgRow['SQL Original Statement'] ?? null;
+                if ($createTrgSql) {
+                    // Strip DEFINER clause for cross-host restore portability
+                    $portableSql = preg_replace('/DEFINER=`[^`]+`@`[^`]+`\s+/i', '', (string) $createTrgSql);
+                    $out[] = "DROP TRIGGER IF EXISTS `{$trgName}`;;";
+                    $out[] = $portableSql . ';;';
+                }
+            }
+            $out[] = 'DELIMITER ;';
+            $out[] = '';
+        }
+
+        // Export stored procedures & functions for current DB
+        $currentDb = (string) $pdo->query('SELECT DATABASE()')->fetchColumn();
+        if ($currentDb !== '') {
+            $dbQuoted = $pdo->quote($currentDb);
+            foreach (['PROCEDURE', 'FUNCTION'] as $routineType) {
+                $statusRows = $pdo->query("SHOW {$routineType} STATUS WHERE Db = {$dbQuoted}")->fetchAll(PDO::FETCH_ASSOC);
+                if (!empty($statusRows)) {
+                    $out[] = 'DELIMITER ;;';
+                    foreach ($statusRows as $rRow) {
+                        $rName = str_replace('`', '``', (string) ($rRow['Name'] ?? ''));
+                        if ($rName === '') {
+                            continue;
+                        }
+                        $createRoutine = $pdo->query("SHOW CREATE {$routineType} `{$rName}`")->fetch(PDO::FETCH_ASSOC);
+                        $colKey = "Create " . ucfirst(strtolower($routineType));
+                        $createSql = $createRoutine[$colKey] ?? null;
+                        if ($createSql) {
+                            $portable = preg_replace('/DEFINER=`[^`]+`@`[^`]+`\s+/i', '', (string) $createSql);
+                            $out[] = "DROP {$routineType} IF EXISTS `{$rName}`;;";
+                            $out[] = $portable . ';;';
+                        }
+                    }
+                    $out[] = 'DELIMITER ;';
+                    $out[] = '';
+                }
+            }
+        }
+
         $out[] = 'SET FOREIGN_KEY_CHECKS=1;';
 
         return implode("\n", $out) . "\n";
@@ -399,7 +450,8 @@ class DatabaseBackupService
     }
 
     /**
-     * Split SQL file into individual statements safely while detecting unclosed quotes or block comments.
+     * Split SQL file into individual statements safely while handling DELIMITER directives
+     * and detecting unclosed quotes or block comments.
      *
      * @return array{statements: array<int, string>, unclosed_quote: bool, unclosed_block_comment: bool}
      */
@@ -407,10 +459,12 @@ class DatabaseBackupService
     {
         $statements = [];
         $current = '';
+        $delimiter = ';';
         $inSingleQuote = false;
         $inDoubleQuote = false;
         $inLineComment = false;
         $inBlockComment = false;
+        $sql = str_replace("\r\n", "\n", $sql);
         $len = strlen($sql);
 
         for ($i = 0; $i < $len; $i++) {
@@ -433,6 +487,17 @@ class DatabaseBackupService
             }
 
             if (!$inSingleQuote && !$inDoubleQuote) {
+                // Handle DELIMITER directives at line boundaries
+                if (($i === 0 || $sql[$i - 1] === "\n") && preg_match('/^[ \t]*DELIMITER[ \t]+(\S+)[ \t]*(?:\n|$)/i', substr($sql, $i, 64), $dm)) {
+                    if (trim($current) !== '') {
+                        $statements[] = $current;
+                        $current = '';
+                    }
+                    $delimiter = $dm[1];
+                    $i += strlen($dm[0]) - 1;
+                    continue;
+                }
+
                 if ($ch === '-' && $next === '-') {
                     $inLineComment = true;
                     $i++;
@@ -467,11 +532,13 @@ class DatabaseBackupService
                 $inDoubleQuote = !$inDoubleQuote;
             }
 
-            if ($ch === ';' && !$inSingleQuote && !$inDoubleQuote) {
+            $delimLen = strlen($delimiter);
+            if (!$inSingleQuote && !$inDoubleQuote && $delimLen > 0 && substr($sql, $i, $delimLen) === $delimiter) {
                 if (trim($current) !== '') {
                     $statements[] = $current;
                 }
                 $current = '';
+                $i += $delimLen - 1;
                 continue;
             }
 
@@ -534,13 +601,15 @@ class DatabaseBackupService
         }
 
         try {
-            $cmd = sprintf(
-                '"%s" --defaults-extra-file="%s" --single-transaction --routines --triggers --result-file="%s" "%s"',
+            $cmd = [
                 $binary,
-                $cnfPath,
-                $outputPath,
-                $cfg['database']
-            );
+                "--defaults-extra-file={$cnfPath}",
+                '--single-transaction',
+                '--routines',
+                '--triggers',
+                "--result-file={$outputPath}",
+                (string) $cfg['database'],
+            ];
 
             $descriptors = [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']];
             $proc = @proc_open($cmd, $descriptors, $pipes);
@@ -579,12 +648,11 @@ class DatabaseBackupService
         }
 
         try {
-            $cmd = sprintf(
-                '"%s" --defaults-extra-file="%s" "%s"',
+            $cmd = [
                 $binary,
-                $cnfPath,
-                $cfg['database']
-            );
+                "--defaults-extra-file={$cnfPath}",
+                (string) $cfg['database'],
+            ];
 
             $descriptors = [
                 0 => ['file', $inputPath, 'r'],

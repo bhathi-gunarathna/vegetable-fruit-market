@@ -17,6 +17,7 @@ use App\Livewire\Products\CategoriesUnits;
 use App\Livewire\Stock\ReceivingList;
 use App\Livewire\Stock\CreateReceiving;
 use App\Livewire\Stock\StockAdjustments;
+use App\Livewire\Stock\UnweighedBatches;
 use App\Livewire\Expenses\ExpenseList;
 use App\Livewire\Reports\ReportIndex;
 use App\Livewire\Treasury\BankRegister;
@@ -25,6 +26,7 @@ use App\Livewire\Treasury\DailyCashClosingIndex;
 use App\Http\Controllers\BackupDownloadController;
 use App\Http\Controllers\ReportExportController;
 use App\Livewire\Admin\DatabaseBackup;
+use App\Livewire\Admin\ReceiptSettings;
 use App\Livewire\Users\UserList;
 
 // Guest Authentication
@@ -75,6 +77,7 @@ Route::middleware('auth')->group(function () {
     Route::middleware('permission:manage stock')->group(function () {
         Route::get('/stock/receivings', ReceivingList::class)->name('stock.receivings');
         Route::get('/stock/receivings/create', CreateReceiving::class)->name('stock.receivings.create');
+        Route::get('/stock/consignments', UnweighedBatches::class)->name('stock.consignments');
         Route::get('/stock/adjustments', StockAdjustments::class)->name('stock.adjustments');
     });
 
@@ -117,4 +120,8 @@ Route::middleware('auth')->group(function () {
             ->where('filename', '[A-Za-z0-9._-]+')
             ->name('backups.download');
     });
+
+    Route::get('/settings/receipt', ReceiptSettings::class)
+        ->middleware('permission:manage settings|manage users')
+        ->name('settings.receipt');
 });

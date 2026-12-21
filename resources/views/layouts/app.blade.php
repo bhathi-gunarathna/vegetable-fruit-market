@@ -87,6 +87,11 @@
                     <span>📦</span> තොග ලබාගැනීම් (GRN)
                 </a>
 
+                <a class="flex items-center gap-2.5 rounded-lg px-3 py-2 transition {{ request()->routeIs('stock.consignments') ? 'bg-emerald-600 text-white font-semibold shadow' : 'text-slate-300 hover:bg-slate-800 hover:text-white' }}"
+                   href="{{ route('stock.consignments') }}">
+                    <span>🧺</span> නොමැන්න තොග / පියවීම්
+                </a>
+
                 <a class="flex items-center gap-2.5 rounded-lg px-3 py-2 transition {{ request()->routeIs('stock.adjustments') ? 'bg-emerald-600 text-white font-semibold shadow' : 'text-slate-300 hover:bg-slate-800 hover:text-white' }}"
                    href="{{ route('stock.adjustments') }}">
                     <span>⚠️</span> තොග ගැලපීම්
@@ -169,7 +174,7 @@
                 </a>
                 @endcan
 
-                @canany(['manage users', 'manage backups'])
+                @canany(['manage users', 'manage backups', 'manage settings'])
                     <div class="pt-3 pb-1 text-xs font-bold uppercase tracking-wider text-slate-400 px-3">
                         පරිපාලනය
                     </div>
@@ -179,6 +184,12 @@
                         <span>👥</span> පරිශීලකයින්
                     </a>
                     @endcan
+                    @canany(['manage settings', 'manage users'])
+                    <a class="flex items-center gap-2.5 rounded-lg px-3 py-2 transition {{ request()->routeIs('settings.receipt') ? 'bg-emerald-600 text-white font-semibold shadow' : 'text-slate-300 hover:bg-slate-800 hover:text-white' }}"
+                       href="{{ route('settings.receipt') }}">
+                        <span>🧾</span> බිල්පත් සැකසුම්
+                    </a>
+                    @endcanany
                     @can('manage backups')
                     <a class="flex items-center gap-2.5 rounded-lg px-3 py-2 transition {{ request()->routeIs('backups.*') ? 'bg-emerald-600 text-white font-semibold shadow' : 'text-slate-300 hover:bg-slate-800 hover:text-white' }}"
                        href="{{ route('backups.index') }}">

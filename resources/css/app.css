@@ -9,6 +9,10 @@ body {
     -moz-osx-font-smoothing: grayscale;
 }
 
+.thermal-bill {
+    font-variant-numeric: tabular-nums lining-nums;
+}
+
 html.app-shell-html,
 body.app-shell-body {
     height: 100vh;
@@ -73,7 +77,7 @@ body.app-shell-body {
 
 @media print {
     @page {
-        margin: 8mm;
+        margin: 4mm;
     }
 
     html {
@@ -113,22 +117,16 @@ body.app-shell-body {
         max-height: none !important;
         overflow: visible !important;
         width: 100% !important;
-        max-width: 80mm !important;
+        max-width: 78mm !important;
         margin: 0 auto !important;
         padding: 2mm !important;
         color: #000000 !important;
+        background: #ffffff !important;
     }
 
-    .print-invoice-card {
-        box-shadow: none !important;
-        border: none !important;
-        border-radius: 0 !important;
-        max-height: none !important;
-        overflow: visible !important;
-        width: 100% !important;
-        max-width: 100% !important;
-        margin: 0 !important;
-        padding: 0 !important;
+    .thermal-bill,
+    .thermal-bill * {
         color: #000000 !important;
+        border-color: #000000 !important;
     }
 }

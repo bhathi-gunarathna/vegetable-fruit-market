@@ -49,8 +49,14 @@ class SalesService
         }
 
         $canOverridePrice = $actor->can('override pos price');
+        $soldAt = now();
+        $effectiveChannel = $requestedMethod === 'credit'
+            ? ($data['down_payment_method'] ?? 'cash')
+            : $requestedMethod;
+        $needsCashLock = $effectiveChannel === 'cash' && Decimal::gt(Decimal::money($data['paid_amount'] ?? '0'), '0.00', 2);
 
-        return DB::transaction(function () use ($data, $userId, $canOverridePrice) {
+        $runner = function () use ($data, $userId, $canOverridePrice, $soldAt) {
+            return DB::transaction(function () use ($data, $userId, $canOverridePrice, $soldAt) {
             // Aggregate quantities per batch first to prevent duplicate-line overselling
             $requestedByBatch = [];
             foreach ($data['items'] as $line) {
@@ -85,6 +91,15 @@ class SalesService
                     throw ValidationException::withMessages(['items' => "Selected batch #{$batchId} was not found."]);
                 }
 
+                if ($batch->isUnweighed()) {
+                    if ($batch->settlement_status !== 'open') {
+                        throw ValidationException::withMessages([
+                            'items' => "Unweighed batch #{$batch->id} ({$batch->product->name} - {$batch->farmer->name}) is already settled and closed.",
+                        ]);
+                    }
+                    continue;
+                }
+
                 $remaining = $batch->remaining_quantity;
                 if (Decimal::gt($totalQty, $remaining, 3)) {
                     throw ValidationException::withMessages([
@@ -108,8 +123,8 @@ class SalesService
                     throw ValidationException::withMessages(['items' => 'Selling price must be greater than zero.']);
                 }
 
-                // Server-side price enforcement against the selected batch selling price
-                if (!Decimal::eq($price, $batchPrice, 2) && !$canOverridePrice) {
+                // Server-side price enforcement against the selected batch selling price (unweighed consignment batches are editable at POS)
+                if (!$batch->isUnweighed() && !Decimal::eq($price, $batchPrice, 2) && !$canOverridePrice) {
                     throw ValidationException::withMessages([
                         'items' => "Selling price for batch #{$batch->id} must match batch price (Rs {$batchPrice}). Price override requires manager authorization.",
                     ]);
@@ -165,10 +180,14 @@ class SalesService
                 }
             }
 
+            do {
+                $invoiceNo = 'INV-' . $soldAt->format('ymd-His') . '-' . random_int(10000, 99999);
+            } while (Sale::query()->where('invoice_no', $invoiceNo)->exists());
+
             $sale = Sale::create([
-                'invoice_no' => 'INV-' . now()->format('ymd-His') . '-' . random_int(100, 999),
+                'invoice_no' => $invoiceNo,
                 'customer_id' => $customer?->id,
-                'sold_at' => now(),
+                'sold_at' => $soldAt,
                 'status' => 'completed',
                 'subtotal' => $subtotal,
                 'discount' => $discount,
@@ -249,6 +268,11 @@ class SalesService
 
             return $sale->load(['items.batch.farmer', 'items.batch.product.unit', 'items.product', 'payments', 'creator', 'customer']);
         }, 3);
+        };
+
+        return $needsCashLock
+            ? $this->treasury->withCashDateLock($soldAt->toDateString(), $runner)
+            : $runner();
     }
 
     /**
@@ -265,7 +289,10 @@ class SalesService
             throw ValidationException::withMessages(['reason' => 'A void reason is required.']);
         }
 
-        return DB::transaction(function () use ($saleId, $userId, $reason) {
+        $now = now();
+
+        return $this->treasury->withCashDateLock($now->toDateString(), function () use ($saleId, $userId, $reason, $now) {
+            return DB::transaction(function () use ($saleId, $userId, $reason, $now) {
             $sale = Sale::query()->lockForUpdate()->with(['items', 'payments'])->findOrFail($saleId);
 
             if ($sale->status === 'voided') {
@@ -275,11 +302,20 @@ class SalesService
             // Lock all impacted batches in ascending order before restoring stock
             $batchIds = $sale->items->pluck('stock_receiving_item_id')->unique()->sort()->values()->all();
             $batches = StockReceivingItem::query()
+                ->with(['product', 'farmer'])
                 ->whereIn('id', $batchIds)
                 ->orderBy('id')
                 ->lockForUpdate()
                 ->get()
                 ->keyBy('id');
+
+            foreach ($batches as $batch) {
+                if ($batch->intake_mode === 'unweighed' && $batch->settlement_status === 'settled') {
+                    throw ValidationException::withMessages([
+                        'sale' => "Cannot void {$sale->invoice_no} because unweighed vendor batch #{$batch->id} ({$batch->product->name} - {$batch->farmer->name}) has already been settled.",
+                    ]);
+                }
+            }
 
             foreach ($sale->items as $item) {
                 $batch = $batches->get($item->stock_receiving_item_id);
@@ -290,7 +326,6 @@ class SalesService
                 }
             }
 
-            $now = now();
             $reversedTotal = Decimal::zero(2);
 
             // Reverse all non-reversed payments associated with this sale
@@ -454,5 +489,6 @@ class SalesService
 
             return $sale->fresh(['items.batch.farmer', 'items.product', 'payments', 'creator', 'voidedBy', 'customer']);
         }, 3);
+        });
     }
 }

@@ -2,6 +2,7 @@
 
 namespace App\Livewire\Pos;
 
+use App\Models\AuditLog;
 use App\Models\Customer;
 use App\Models\Product;
 use App\Models\Sale;
@@ -9,6 +10,7 @@ use App\Models\StockReceivingItem;
 use App\Services\SalesService;
 use App\Support\Decimal;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\DB;
 use Livewire\Component;
 
 class CreateSale extends Component
@@ -27,6 +29,13 @@ class CreateSale extends Component
     public string $lastChangeAmount = '0.00';
     public bool $showReceiptModal = false;
 
+    public bool $showQuickCustomerModal = false;
+    public string $newCustomerName = '';
+    public string $newCustomerType = 'wholesale';
+    public string $newCustomerPhone = '';
+    public string $newCustomerAddress = '';
+    public string $newCustomerCreditLimit = '0.00';
+
     public function mount(): void
     {
         abort_unless(Auth::user()?->can('manage pos'), 403, 'Unauthorized to access POS.');
@@ -41,9 +50,15 @@ class CreateSale extends Component
         abort_unless(Auth::user()?->can('manage pos'), 403);
 
         $batch = StockReceivingItem::with(['product.unit', 'farmer'])->findOrFail($batchId);
-        $available = $batch->remaining_quantity;
+        $isUnweighed = $batch->isUnweighed();
 
-        if (!Decimal::gt($available, '0.000', 3)) {
+        if ($isUnweighed && $batch->settlement_status !== 'open') {
+            $this->addError('cart', "Unweighed batch #{$batch->id} is already settled.");
+            return;
+        }
+
+        $available = $batch->remaining_quantity;
+        if (!$isUnweighed && !Decimal::gt($available, '0.000', 3)) {
             $this->addError('cart', "Batch #{$batch->id} is out of stock.");
             return;
         }
@@ -52,7 +67,7 @@ class CreateSale extends Component
         if (isset($this->cart[$key])) {
             $currentQty = Decimal::qty($this->cart[$key]['quantity']);
             $nextQty = Decimal::add($currentQty, '1.000', 3);
-            if (Decimal::lte($nextQty, $available, 3)) {
+            if ($isUnweighed || Decimal::lte($nextQty, $available, 3)) {
                 $this->cart[$key]['quantity'] = $nextQty;
             } else {
                 $this->addError('cart', "Cannot add more. Available in batch #{$batch->id} is {$available}.");
@@ -63,18 +78,35 @@ class CreateSale extends Component
                 'product' => $batch->product->name,
                 'unit' => $batch->product->unit->symbol ?? '',
                 'farmer' => $batch->farmer->name,
-                'available' => $available,
-                'quantity' => Decimal::lte('1.000', $available, 3) ? '1.000' : $available,
+                'is_unweighed' => $isUnweighed,
+                'available' => $isUnweighed ? null : $available,
+                'quantity' => $isUnweighed ? '1.000' : (Decimal::lte('1.000', $available, 3) ? '1.000' : $available),
                 'unit_price' => Decimal::money($batch->selling_price),
             ];
         }
 
+        $this->search = '';
         $this->updatePaidAmount();
+    }
+
+    public function clearSearch(): void
+    {
+        $this->search = '';
     }
 
     public function removeBatch(string $key): void
     {
         unset($this->cart[$key]);
+        $this->updatePaidAmount();
+    }
+
+    public function updatedCart(): void
+    {
+        $this->updatePaidAmount();
+    }
+
+    public function updatedDiscount(): void
+    {
         $this->updatePaidAmount();
     }
 
@@ -166,14 +198,29 @@ class CreateSale extends Component
         foreach ($this->cart as $line) {
             $batch = StockReceivingItem::find($line['batch_id']);
             $qtyDec = Decimal::qty($line['quantity']);
-            if (!$batch || !Decimal::gt($qtyDec, '0.000', 3) || Decimal::gt($qtyDec, $batch->remaining_quantity, 3)) {
+            if (!$batch || !Decimal::gt($qtyDec, '0.000', 3)) {
+                $this->addError('cart', "Batch #{$line['batch_id']} ({$line['product']}) invalid quantity.");
+                return;
+            }
+
+            if ($batch->isUnweighed()) {
+                if ($batch->settlement_status !== 'open') {
+                    $this->addError('cart', "Batch #{$line['batch_id']} ({$line['product']}) is already settled and closed.");
+                    return;
+                }
+            } elseif (Decimal::gt($qtyDec, $batch->remaining_quantity, 3)) {
                 $this->addError('cart', "Batch #{$line['batch_id']} ({$line['product']}) does not have {$qtyDec} available.");
                 return;
             }
 
-            $effectivePrice = $canOverridePrice
+            $effectivePrice = ($batch->isUnweighed() || $canOverridePrice)
                 ? Decimal::money($line['unit_price'])
                 : Decimal::money($batch->selling_price);
+
+            if (!Decimal::gt($effectivePrice, '0.00', 2)) {
+                $this->addError('cart', "Batch #{$line['batch_id']} ({$line['product']}) සඳහා වලංගු විකුණුම් මිලක් ඇතුළත් කරන්න.");
+                return;
+            }
 
             $serverSubtotal = Decimal::add($serverSubtotal, Decimal::mul($qtyDec, $effectivePrice, 2), 2);
             $items[] = [
@@ -226,17 +273,70 @@ class CreateSale extends Component
         }
     }
 
+    public function openQuickCustomerModal(): void
+    {
+        abort_unless(Auth::user()?->can('manage customers'), 403);
+        $this->reset(['newCustomerName', 'newCustomerPhone', 'newCustomerAddress']);
+        $this->newCustomerType = 'wholesale';
+        $this->newCustomerCreditLimit = '0.00';
+        $this->resetValidation(['newCustomerName', 'newCustomerType', 'newCustomerPhone', 'newCustomerAddress', 'newCustomerCreditLimit']);
+        $this->showQuickCustomerModal = true;
+    }
+
+    public function closeQuickCustomerModal(): void
+    {
+        $this->showQuickCustomerModal = false;
+    }
+
+    public function saveQuickCustomer(): void
+    {
+        abort_unless(Auth::user()?->can('manage customers'), 403);
+
+        $validated = $this->validate([
+            'newCustomerName' => 'required|string|min:2|max:150',
+            'newCustomerType' => 'required|in:wholesale,retail',
+            'newCustomerPhone' => 'nullable|string|max:30',
+            'newCustomerAddress' => 'nullable|string|max:300',
+            'newCustomerCreditLimit' => 'required|numeric|min:0',
+        ]);
+
+        $customer = DB::transaction(function () use ($validated) {
+            $cust = Customer::create([
+                'name' => trim($validated['newCustomerName']),
+                'customer_type' => $validated['newCustomerType'],
+                'phone' => $validated['newCustomerPhone'] ?: null,
+                'address' => $validated['newCustomerAddress'] ?: null,
+                'credit_limit' => Decimal::money($validated['newCustomerCreditLimit']),
+                'is_active' => true,
+            ]);
+
+            AuditLog::create([
+                'user_id' => Auth::id(),
+                'action' => 'customer.created',
+                'subject_type' => Customer::class,
+                'subject_id' => $cust->id,
+                'description' => "Customer {$cust->name} ({$cust->customer_type}) quick-added from POS",
+                'created_at' => now(),
+            ]);
+
+            return $cust;
+        });
+
+        $this->customerId = $customer->id;
+        $this->showQuickCustomerModal = false;
+    }
+
     public function render()
     {
-        $products = Product::query()
-            ->where('is_active', true)
-            ->when($this->search, function ($q) {
-                $term = '%' . trim($this->search) . '%';
-                $q->where(fn ($sub) => $sub->where('name', 'like', $term)->orWhere('sku', 'like', $term));
-            })
-            ->with(['unit', 'batches' => fn ($q) => $q->with('farmer')->latest()->limit(30)])
-            ->limit(30)
-            ->get();
+        $term = trim($this->search);
+        $products = $term !== ''
+            ? Product::query()
+                ->where('is_active', true)
+                ->where(fn ($sub) => $sub->where('name', 'like', '%' . $term . '%')->orWhere('sku', 'like', '%' . $term . '%'))
+                ->with(['unit', 'batches' => fn ($q) => $q->with('farmer')->latest()->limit(30)])
+                ->limit(15)
+                ->get()
+            : collect();
 
         $customers = Customer::where('is_active', true)->orderBy('name')->get();
 
