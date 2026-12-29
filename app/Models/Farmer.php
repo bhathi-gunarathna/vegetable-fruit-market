@@ -4,20 +4,31 @@ namespace App\Models;
 
 use App\Support\Decimal;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsToMany;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 
 class Farmer extends Model
 {
-    protected $fillable = ['name', 'phone', 'address', 'nic', 'notes', 'is_active'];
+    protected $fillable = ['name', 'supplier_type', 'phone', 'address', 'nic', 'notes', 'is_active'];
 
     protected function casts(): array
     {
         return ['is_active' => 'boolean'];
     }
 
-    public function batches(): HasMany
+    public function suppliedProducts(): BelongsToMany
     {
-        return $this->hasMany(StockReceivingItem::class);
+        return $this->belongsToMany(Product::class, 'farmer_product')->withTimestamps();
+    }
+
+    public function unweighedSaleItems(): HasMany
+    {
+        return $this->hasMany(SaleItem::class);
+    }
+
+    public function saleItems(): HasMany
+    {
+        return $this->hasMany(SaleItem::class);
     }
 
     public function payments(): HasMany
@@ -58,5 +69,19 @@ class Farmer extends Model
             : $this->payments()->get(['amount']);
 
         return Decimal::sum($payments->pluck('amount'), 2);
+    }
+
+    public function getPendingSalesAmountAttribute(): string
+    {
+        if (array_key_exists('pending_sales_sum', $this->attributes)) {
+            return Decimal::money($this->attributes['pending_sales_sum'] ?? '0');
+        }
+
+        $total = $this->saleItems()
+            ->where('settlement_status', 'open')
+            ->whereHas('sale', fn ($q) => $q->where('status', 'completed'))
+            ->sum('line_total');
+
+        return Decimal::money($total);
     }
 }

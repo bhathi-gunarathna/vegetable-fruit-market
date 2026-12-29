@@ -6,8 +6,6 @@ use App\Livewire\Pos\CreateSale;
 use App\Models\Category;
 use App\Models\Farmer;
 use App\Models\Product;
-use App\Models\StockReceiving;
-use App\Models\StockReceivingItem;
 use App\Models\Unit;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -21,7 +19,8 @@ class PosLivewireTest extends TestCase
 
     protected User $user;
     protected User $manager;
-    protected StockReceivingItem $batch;
+    protected Farmer $farmer;
+    protected Product $product;
 
     protected function setUp(): void
     {
@@ -31,7 +30,7 @@ class PosLivewireTest extends TestCase
         $cashierRole->syncPermissions(['view dashboard', 'manage pos']);
 
         $managerRole = Role::firstOrCreate(['name' => 'manager']);
-        $managerRole->syncPermissions(['view dashboard', 'manage pos', 'override pos price']);
+        $managerRole->syncPermissions(['view dashboard', 'manage pos', 'void sales']);
 
         $this->user = User::create([
             'name' => 'Cashier POS',
@@ -49,45 +48,32 @@ class PosLivewireTest extends TestCase
 
         $unit = Unit::create(['name' => 'Kilogram', 'symbol' => 'kg', 'precision' => 3, 'is_active' => true]);
         $cat = Category::create(['name' => 'Fruits', 'is_active' => true]);
-        $farmer = Farmer::create(['name' => 'Fruit Grower Sunil', 'is_active' => true]);
-        $product = Product::create(['name' => 'Papaya', 'category_id' => $cat->id, 'unit_id' => $unit->id, 'is_active' => true]);
-
-        $grn = StockReceiving::create([
-            'reference_no' => 'GRN-POS-TEST',
-            'received_at' => now(),
-            'created_by' => $this->manager->id,
-        ]);
-
-        $this->batch = $grn->items()->create([
-            'farmer_id' => $farmer->id,
-            'product_id' => $product->id,
-            'quantity_received' => '50.000',
-            'quantity_sold' => '0.000',
-            'quantity_damaged' => '0.000',
-            'quantity_returned' => '0.000',
-            'buying_price' => '100.00',
-            'selling_price' => '160.00',
-        ]);
+        $this->farmer = Farmer::create(['name' => 'Fruit Grower Sunil', 'supplier_type' => 'farmer', 'is_active' => true]);
+        $this->product = Product::create(['name' => 'Papaya', 'category_id' => $cat->id, 'unit_id' => $unit->id, 'is_active' => true]);
+        $this->farmer->suppliedProducts()->sync([$this->product->id]);
     }
 
-    public function test_cashier_can_add_batch_and_checkout_in_pos(): void
+    public function test_cashier_can_select_product_supplier_and_checkout_in_unified_pos(): void
     {
         $this->actingAs($this->user);
 
+        $cartKey = $this->farmer->id . '_' . $this->product->id;
+
         Livewire::test(CreateSale::class)
-            ->call('addBatch', $this->batch->id)
-            ->assertSet('cart.' . $this->batch->id . '.quantity', '1.000')
-            ->assertSet('cart.' . $this->batch->id . '.unit_price', '160.00')
-            ->set('cart.' . $this->batch->id . '.quantity', '5')
+            ->assertDontSee('Fruit Grower Sunil')
+            ->call('selectProduct', $this->product->id)
+            ->assertSee('Fruit Grower Sunil')
+            ->call('selectFarmer', $this->farmer->id)
+            ->set('entryUnitPrice', '160.00')
+            ->set('entryQuantity', '5.000')
+            ->call('addEntryToCart')
+            ->assertSet('cart.' . $cartKey . '.quantity', '5.000')
+            ->assertSet('cart.' . $cartKey . '.unit_price', '160.00')
             ->set('discount', '50.00')
             ->set('paidAmount', '750.00')
             ->call('checkout')
             ->assertHasNoErrors()
             ->assertSet('showReceiptModal', true);
-
-        $this->batch->refresh();
-        $this->assertEquals('5.000', $this->batch->quantity_sold);
-        $this->assertEquals('45.000', $this->batch->remaining_quantity);
 
         $this->assertDatabaseHas('sales', [
             'subtotal' => 800.00,
@@ -95,40 +81,30 @@ class PosLivewireTest extends TestCase
             'total' => 750.00,
             'status' => 'completed',
         ]);
-    }
 
-    public function test_cashier_unit_price_tampering_is_enforced_to_batch_price(): void
-    {
-        $this->actingAs($this->user);
-
-        Livewire::test(CreateSale::class)
-            ->call('addBatch', $this->batch->id)
-            ->set('cart.' . $this->batch->id . '.quantity', '2')
-            ->set('cart.' . $this->batch->id . '.unit_price', '10.00')
-            ->set('paidAmount', '320.00')
-            ->call('checkout')
-            ->assertHasNoErrors();
-
-        // Must charge batch price (2 * 160 = 320), not tampered 10.00
-        $this->assertDatabaseHas('sales', [
-            'subtotal' => 320.00,
-            'total' => 320.00,
+        $this->assertDatabaseHas('sale_items', [
+            'farmer_id' => $this->farmer->id,
+            'product_id' => $this->product->id,
+            'quantity' => '5.000',
+            'unit_price' => 160.00,
+            'line_total' => 800.00,
+            'settlement_status' => 'open',
         ]);
     }
 
-    public function test_pos_receipt_and_sales_reprint_render_custom_bill_template_with_savings(): void
+    public function test_pos_receipt_and_sales_reprint_render_custom_bill_template(): void
     {
         $this->assertSame('Asia/Colombo', config('app.timezone'));
         $this->assertSame('Asia/Colombo', date_default_timezone_get());
 
         $this->actingAs($this->manager);
 
-        // Regular batch selling price is 160.00; manager sells 1 kg at 150.00 (10.00 line saving)
-        // Customer tenders 500.00 -> change 350.00, customer savings (ඔබට ලැබුණ ලාභය) = 10.00
-        $component = Livewire::test(CreateSale::class)
-            ->call('addBatch', $this->batch->id)
-            ->set('cart.' . $this->batch->id . '.quantity', '1.000')
-            ->set('cart.' . $this->batch->id . '.unit_price', '150.00')
+        Livewire::test(CreateSale::class)
+            ->call('selectProduct', $this->product->id)
+            ->call('selectFarmer', $this->farmer->id)
+            ->set('entryQuantity', '1.000')
+            ->set('entryUnitPrice', '150.00')
+            ->call('addEntryToCart')
             ->set('paidAmount', '500.00')
             ->call('checkout')
             ->assertHasNoErrors()
@@ -158,29 +134,117 @@ class PosLivewireTest extends TestCase
             ->assertDontSee('ඔබට ලැබුණ ලාභය');
     }
 
-    public function test_pos_search_only_shows_dropdown_while_searching_and_clears_on_add(): void
+    public function test_pos_handles_multiple_suppliers_and_hides_unrelated_or_inactive_suppliers(): void
     {
+        $unit = Unit::where('symbol', 'kg')->firstOrFail();
+        $cat = Category::firstOrFail();
+        $carrot = Product::create(['name' => 'Carrot', 'sku' => 'VEG-CRT', 'category_id' => $cat->id, 'unit_id' => $unit->id, 'is_active' => true]);
+
+        $amal = Farmer::create(['name' => 'Amal', 'supplier_type' => 'farmer', 'is_active' => true]);
+        $nimal = Farmer::create(['name' => 'Nimal', 'supplier_type' => 'trader', 'is_active' => true]);
+        $inactive = Farmer::create(['name' => 'Inactive Sup', 'is_active' => false]);
+
+        $amal->suppliedProducts()->sync([$carrot->id]);
+        $nimal->suppliedProducts()->sync([$carrot->id]);
+        $inactive->suppliedProducts()->sync([$carrot->id]);
+
         $this->actingAs($this->user);
 
         Livewire::test(CreateSale::class)
+            ->set('search', 'Carrot')
+            ->assertSee('Carrot')
+            ->assertDontSee('Amal')
+            ->assertDontSee('Nimal')
+            ->call('selectProduct', $carrot->id)
+            ->assertDispatched('pos-focus-farmer')
+            ->assertSee('Amal')
+            ->assertSee('Nimal')
+            ->assertDontSee('Inactive Sup')
             ->assertDontSee('Fruit Grower Sunil')
+            ->call('selectFarmer', $amal->id)
+            ->assertDispatched('pos-focus-qty')
+            ->set('entryUnitPrice', '200.00')
+            ->set('entryQuantity', '4.000')
+            ->assertSet('entryLineTotal', '800.00')
+            ->call('addEntryToCart')
+            ->assertHasNoErrors()
+            ->call('selectProduct', $carrot->id)
+            ->call('selectFarmer', $nimal->id)
+            ->set('entryUnitPrice', '220.00')
+            ->set('entryQuantity', '5.000')
+            ->assertSet('entryLineTotal', '1100.00')
+            ->call('addEntryToCart')
+            ->assertHasNoErrors()
+            ->assertSet('paidAmount', '1900.00')
+            ->call('checkout')
+            ->assertHasNoErrors()
+            ->assertSet('showReceiptModal', true);
+
+        $sale = \App\Models\Sale::latest('id')->firstOrFail();
+        $receiptHtml = view('components.bill-receipt', ['sale' => $sale->load(['items.product.unit', 'creator', 'customer'])])->render();
+        $this->assertStringContainsString('Carrot', $receiptHtml);
+        $this->assertStringNotContainsString('Amal', $receiptHtml);
+        $this->assertStringNotContainsString('Nimal', $receiptHtml);
+    }
+
+    public function test_smart_fast_pos_categories_recent_supplier_filter_quick_qty_cash_change_and_shortcuts(): void
+    {
+        $unit = Unit::where('symbol', 'kg')->firstOrFail();
+        $catVeg = Category::create(['name' => 'Vegetables', 'is_active' => true]);
+        $cabbage = Product::create(['name' => 'Cabbage', 'sku' => 'VEG-CAB', 'category_id' => $catVeg->id, 'unit_id' => $unit->id, 'is_active' => true]);
+        $noSupProd = Product::create(['name' => 'OrphanLeek', 'sku' => 'VEG-OLK', 'category_id' => $catVeg->id, 'unit_id' => $unit->id, 'is_active' => true]);
+
+        $farmerOne = Farmer::create(['name' => 'Sunil Rathnayake', 'is_active' => true]);
+        $farmerTwo = Farmer::create(['name' => 'Bandara Silva', 'is_active' => true]);
+        $farmerOne->suppliedProducts()->sync([$cabbage->id]);
+        $farmerTwo->suppliedProducts()->sync([$cabbage->id]);
+
+        $this->actingAs($this->user);
+
+        Livewire::test(CreateSale::class)
+            ->assertSee('id="pos-product-search"', false)
+            ->assertSee('id="pos-checkout-btn"', false)
+            ->assertSee('F2')
+            ->assertSee('F3')
+            ->assertSee('F4')
+            ->assertSee('F8')
+            ->assertSee('F12')
+            ->assertSee('සැපයුම්කරුවන් නැත')
+            ->call('selectCategory', $catVeg->id)
+            ->assertSee('Cabbage')
+            ->assertSee('OrphanLeek')
             ->assertDontSee('Papaya')
-            ->set('search', 'Papaya')
-            ->assertSee('Batch 1 ක් ඇත')
+            ->call('selectCategory', null)
             ->assertSee('Papaya')
-            ->assertSee('Fruit Grower Sunil')
-            ->assertSee('160.00')
-            ->call('addBatch', $this->batch->id)
-            ->assertSet('search', '')
-            ->assertDontSee('Batch 1 ක් ඇත')
-            ->assertSet('cart.' . $this->batch->id . '.quantity', '1.000')
-            ->assertSee('බිල්පතට එක් කළ අයිතම')
-            ->assertSee('Papaya')
-            ->set('search', 'Papaya')
-            ->assertSee('Batch 1 ක් ඇත')
-            ->call('clearSearch')
-            ->assertSet('search', '')
-            ->assertDontSee('Batch 1 ක් ඇත')
-            ->assertSee('Papaya');
+            ->call('selectProduct', $cabbage->id)
+            ->assertSet('recentProductIds', [$cabbage->id])
+            ->set('farmerSearch', 'Sunil')
+            ->assertSee('Sunil Rathnayake')
+            ->assertDontSee('Bandara Silva')
+            ->set('farmerSearch', '')
+            ->assertSee('Bandara Silva')
+            ->call('selectFarmer', $farmerOne->id)
+            ->set('entryUnitPrice', '150.00')
+            ->call('setQuickQuantity', '5.000')
+            ->assertSet('entryLineTotal', '750.00')
+            ->call('addEntryToCart')
+            ->assertHasNoErrors()
+            ->assertSee('ඉක්මන් / මෑත භාණ්ඩ')
+            ->call('selectProduct', $cabbage->id)
+            ->call('selectFarmer', $farmerTwo->id)
+            ->set('entryUnitPrice', '160.00')
+            ->call('setQuickQuantity', '2.000')
+            ->call('addEntryToCart')
+            ->assertSet('subtotal', '1070.00')
+            ->call('removeLine', $farmerTwo->id . '_' . $cabbage->id)
+            ->set('cart.' . $farmerOne->id . '_' . $cabbage->id . '.quantity', '4.000')
+            ->set('discount', '50.00')
+            ->assertSet('total', '550.00')
+            ->call('setQuickCash', '1000')
+            ->assertSet('changeAmount', '450.00')
+            ->call('checkout')
+            ->assertHasNoErrors()
+            ->assertSet('lastChangeAmount', '450.00')
+            ->assertSet('showReceiptModal', true);
     }
 }

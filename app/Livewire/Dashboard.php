@@ -7,7 +7,6 @@ use App\Models\Expense;
 use App\Models\Farmer;
 use App\Models\Sale;
 use App\Models\SaleItem;
-use App\Models\StockReceivingItem;
 use App\Support\Decimal;
 use Illuminate\Support\Facades\Auth;
 use Livewire\Component;
@@ -40,27 +39,33 @@ class Dashboard extends Component
         $todayGrossProfit = Decimal::max('0.00', Decimal::sub($todaySales, $todayCogs, 2), 2);
         $todayPendingConsignmentRevenue = Decimal::money(
             SaleItem::whereIn('sale_id', $todayCompletedIds)
-                ->whereHas('batch', fn ($q) => $q->where('intake_mode', 'unweighed')->where('settlement_status', 'open'))
+                ->where('settlement_status', 'open')
                 ->sum('line_total')
         );
 
-        $lowStockBatches = StockReceivingItem::with(['product.unit', 'farmer'])
-            ->where('intake_mode', '!=', 'unweighed')
-            ->whereRaw('(quantity_received - quantity_sold - quantity_damaged - quantity_returned) > 0')
-            ->get()
-            ->filter(fn ($b) => Decimal::lte($b->remaining_quantity, '10.000', 3))
-            ->take(8);
-
-        $openConsignmentsCount = StockReceivingItem::where('intake_mode', 'unweighed')
+        $openUnweighedSales = SaleItem::with(['farmer', 'product.unit', 'sale'])
             ->where('settlement_status', 'open')
-            ->count();
-
-        $openConsignments = StockReceivingItem::with(['farmer', 'product.unit', 'saleItems.sale'])
-            ->where('intake_mode', 'unweighed')
-            ->where('settlement_status', 'open')
-            ->latest('id')
-            ->take(6)
+            ->whereHas('sale', fn ($q) => $q->where('status', 'completed'))
             ->get();
+
+        $openUnweighedGroups = $openUnweighedSales
+            ->groupBy(fn ($si) => $si->farmer_id . '-' . $si->product_id)
+            ->map(function ($rows) {
+                $first = $rows->first();
+                return [
+                    'farmer_id' => $first->farmer_id,
+                    'farmer' => $first->farmer?->name ?? 'N/A',
+                    'product' => $first->product?->name ?? 'N/A',
+                    'unit' => $first->product?->unit?->symbol ?? '',
+                    'qty' => Decimal::sum($rows->pluck('quantity'), 3),
+                    'gross' => Decimal::sum($rows->pluck('line_total'), 2),
+                    'invoices' => $rows->pluck('sale_id')->unique()->count(),
+                ];
+            })
+            ->values();
+
+        $openConsignmentsCount = $openUnweighedGroups->count();
+        $openConsignments = $openUnweighedGroups->take(6);
 
         $recentSales = Sale::with(['creator', 'items'])
             ->latest('sold_at')
@@ -69,6 +74,7 @@ class Dashboard extends Component
 
         $activeFarmersCount = Farmer::where('is_active', true)->count();
         $totalFarmerBalance = Decimal::sum(Farmer::with('ledgerEntries')->get()->map(fn ($f) => Decimal::max('0.00', $f->balance, 2)), 2);
+        $totalPendingUnweighedSales = Decimal::sum($openUnweighedGroups->pluck('gross'), 2);
 
         $creditCustomers = Customer::with('ledgerEntries')->get()
             ->filter(fn ($c) => Decimal::gt($c->balance, '0.00', 2));
@@ -81,12 +87,12 @@ class Dashboard extends Component
             'todayExpenses' => $todayExpenses,
             'todayGrossProfit' => $todayGrossProfit,
             'todayPendingConsignmentRevenue' => $todayPendingConsignmentRevenue,
-            'lowStockBatches' => $lowStockBatches,
             'openConsignments' => $openConsignments,
             'openConsignmentsCount' => $openConsignmentsCount,
             'recentSales' => $recentSales,
             'activeFarmersCount' => $activeFarmersCount,
             'totalFarmerBalance' => $totalFarmerBalance,
+            'totalPendingUnweighedSales' => $totalPendingUnweighedSales,
             'creditCustomersCount' => $creditCustomersCount,
             'totalCustomerReceivable' => $totalCustomerReceivable,
         ])->layout('layouts.app');

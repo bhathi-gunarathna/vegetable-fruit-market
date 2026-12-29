@@ -5,8 +5,21 @@
             <div class="flex items-center gap-2">
                 <a href="{{ route('farmers.index') }}" class="text-slate-400 hover:text-slate-600 text-sm">← ගොවීන් වෙත ආපසු</a>
             </div>
-            <h1 class="text-2xl font-bold text-slate-800 mt-1">{{ $farmer->name }} - ගොවි ගිණුම සහ ලෙජරය</h1>
+            <h1 class="text-2xl font-bold text-slate-800 mt-1">
+                {{ $farmer->name }} - සැපයුම්කරු ගිණුම සහ ලෙජරය
+                <span class="ml-2 inline-flex items-center px-2 py-0.5 rounded text-xs font-semibold align-middle {{ $farmer->supplier_type === 'trader' ? 'bg-amber-100 text-amber-800' : 'bg-sky-100 text-sky-800' }}">
+                    {{ $farmer->supplier_type === 'trader' ? 'වෙළෙන්දා (Trader)' : 'ගොවියා (Farmer)' }}
+                </span>
+            </h1>
             <p class="text-sm text-slate-500">දුරකථන: {{ $farmer->phone ?? 'N/A' }} · NIC: {{ $farmer->nic ?? 'N/A' }} · {{ $farmer->address ?? '' }}</p>
+            @if($farmer->suppliedProducts->isNotEmpty())
+                <div class="flex flex-wrap gap-1.5 mt-2">
+                    <span class="text-xs font-semibold text-slate-500">සපයන භාණ්ඩ:</span>
+                    @foreach($farmer->suppliedProducts as $sp)
+                        <span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium bg-emerald-50 text-emerald-800 border border-emerald-200">{{ $sp->name }}</span>
+                    @endforeach
+                </div>
+            @endif
         </div>
         @can('manage farmer payments')
         <button wire:click="openPaymentModal" class="rounded-lg bg-emerald-600 px-4 py-2.5 font-semibold text-white shadow-sm hover:bg-emerald-500 transition">
@@ -22,9 +35,9 @@
     @endif
 
     <!-- Financial Summary Cards -->
-    <div class="grid gap-4 sm:grid-cols-3">
+    <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <div class="rounded-xl bg-white p-5 shadow-sm border border-slate-200">
-            <p class="text-xs font-medium text-slate-500">මුළු සැපයුම් වටිනාකම (Credit)</p>
+            <p class="text-xs font-medium text-slate-500">පියවූ මුළු වටිනාකම (Credit)</p>
             <p class="mt-2 text-2xl font-bold text-slate-900">Rs {{ \App\Support\Decimal::format($farmer->total_received, 2) }}</p>
         </div>
         <div class="rounded-xl bg-white p-5 shadow-sm border border-slate-200">
@@ -32,10 +45,19 @@
             <p class="mt-2 text-2xl font-bold text-emerald-700">Rs {{ \App\Support\Decimal::format($farmer->total_paid, 2) }}</p>
         </div>
         <div class="rounded-xl bg-white p-5 shadow-sm border border-slate-200">
-            <p class="text-xs font-medium text-slate-500">ගෙවිය යුතු ශේෂය</p>
+            <p class="text-xs font-medium text-slate-500">ගෙවිය යුතු ශේෂය (පියවූ)</p>
             <p class="mt-2 text-2xl font-bold {{ \App\Support\Decimal::gt($farmer->balance, '0.00', 2) ? 'text-rose-600' : 'text-slate-900' }}">
                 Rs {{ \App\Support\Decimal::format($farmer->balance, 2) }}
             </p>
+        </div>
+        <div class="rounded-xl bg-amber-50/60 p-5 shadow-sm border border-amber-200">
+            <p class="text-xs font-medium text-amber-900">නොපියවූ විවෘත විකුණුම්</p>
+            <p class="mt-2 text-2xl font-bold text-amber-800">Rs {{ \App\Support\Decimal::format($farmer->pending_sales_amount, 2) }}</p>
+            @if(\App\Support\Decimal::gt($farmer->pending_sales_amount, '0.00', 2))
+                <a href="{{ route('stock.consignments') }}" class="inline-block mt-1 text-xs font-semibold text-amber-800 hover:underline">
+                    කොමිස් ගණනය කර පියවන්න →
+                </a>
+            @endif
         </div>
     </div>
 
@@ -83,52 +105,57 @@
         </div>
     </div>
 
-    <!-- Batches Supplied Table -->
+    <!-- Unweighed Goods Sales History Table -->
     <div class="rounded-xl bg-white shadow-sm border border-slate-200 overflow-hidden">
         <div class="p-4 border-b border-slate-200 bg-slate-50">
-            <h2 class="text-base font-bold text-slate-800">සපයන ලද මෑත කාලීන තොග (Batches)</h2>
+            <h2 class="text-base font-bold text-slate-800">මෑත කාලීන විකුණුම් සහ පියවීම් (Supplier Sales History)</h2>
         </div>
         <div class="overflow-x-auto">
             <table class="w-full text-left text-sm">
                 <thead class="bg-slate-50 border-b text-xs font-semibold text-slate-500">
                     <tr>
-                        <th class="p-3">Batch ID</th>
+                        <th class="p-3">දිනය / බිල්පත</th>
                         <th class="p-3">භාණ්ඩය</th>
-                        <th class="p-3 text-right">ලැබුණු</th>
-                        <th class="p-3 text-right">විකුණු</th>
-                        <th class="p-3 text-right">හානි/ආපසු</th>
-                        <th class="p-3 text-right">ඉතිරි තොගය</th>
-                        <th class="p-3 text-right">ගැනුම් මිල</th>
+                        <th class="p-3 text-right">ප්‍රමාණය</th>
                         <th class="p-3 text-right">විකුණුම් මිල</th>
+                        <th class="p-3 text-right">එකතුව</th>
+                        <th class="p-3 text-right">කොමිස් / ගෙවීම</th>
+                        <th class="p-3 text-right">තත්ත්වය</th>
                     </tr>
                 </thead>
                 <tbody class="divide-y divide-slate-100">
-                    @forelse($batches as $b)
+                    @forelse($saleItems as $si)
                         <tr class="hover:bg-slate-50">
-                            <td class="p-3 font-semibold text-slate-900">#{{ $b->id }}</td>
-                            <td class="p-3 font-medium text-slate-800">
-                                {{ $b->product->name }}
-                                @if($b->isUnweighed())
-                                    <span class="ml-1 inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold {{ $b->isOpenUnweighed() ? 'bg-amber-100 text-amber-800' : 'bg-emerald-100 text-emerald-800' }}">
-                                        {{ $b->isOpenUnweighed() ? 'නොමැන්න (Open)' : 'පියවූ Consignment' }}
-                                    </span>
-                                    @if(!$b->isOpenUnweighed())
-                                        <button type="button" wire:click="openSlipModal({{ $b->id }})" class="ml-1.5 text-[11px] font-semibold text-emerald-700 hover:text-emerald-900 underline">
-                                            🖨️ ප්‍රකාශය
-                                        </button>
-                                    @endif
+                            <td class="p-3">
+                                <span class="font-mono font-semibold text-slate-900 block">{{ $si->sale?->invoice_no ?? '-' }}</span>
+                                <span class="text-[11px] text-slate-400">{{ $si->sale?->sold_at?->format('M d, h:i A') }}</span>
+                            </td>
+                            <td class="p-3 font-medium text-slate-800">{{ $si->product?->name }}</td>
+                            <td class="p-3 text-right font-semibold">{{ $si->quantity }} {{ $si->product?->unit?->symbol ?? '' }}</td>
+                            <td class="p-3 text-right">Rs {{ \App\Support\Decimal::format($si->unit_price, 2) }}</td>
+                            <td class="p-3 text-right font-semibold">Rs {{ \App\Support\Decimal::format($si->line_total, 2) }}</td>
+                            <td class="p-3 text-right">
+                                @if($si->settlement_status === 'settled')
+                                    <span class="font-bold text-emerald-700 block">Rs {{ \App\Support\Decimal::format($si->payable_amount, 2) }}</span>
+                                    <span class="text-[11px] text-slate-500">කොමිස් {{ \App\Support\Decimal::format($si->commission_rate, 2) }}%</span>
+                                @else
+                                    <span class="text-xs text-slate-400">-</span>
                                 @endif
                             </td>
-                            <td class="p-3 text-right">{{ $b->quantity_received }} {{ $b->product->unit->symbol ?? '' }}</td>
-                            <td class="p-3 text-right">{{ $b->quantity_sold }} {{ $b->product->unit->symbol ?? '' }}</td>
-                            <td class="p-3 text-right text-rose-600">{{ (float)$b->quantity_damaged + (float)$b->quantity_returned }}</td>
-                            <td class="p-3 text-right font-bold text-emerald-700">{{ $b->remaining_quantity }} {{ $b->product->unit->symbol ?? '' }}</td>
-                            <td class="p-3 text-right">Rs {{ number_format((float)$b->buying_price, 2) }}</td>
-                            <td class="p-3 text-right font-semibold">Rs {{ number_format((float)$b->selling_price, 2) }}</td>
+                            <td class="p-3 text-right">
+                                <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold {{ $si->settlement_status === 'settled' ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800' }}">
+                                    {{ $si->settlement_status === 'settled' ? 'පියවූ' : 'විවෘත' }}
+                                </span>
+                                @if($si->settlement_status === 'settled' && $si->settled_at)
+                                    <button type="button" wire:click="openSlipModal({{ $si->product_id }}, '{{ $si->settled_at->toIso8601String() }}')" class="ml-1.5 text-[11px] font-semibold text-emerald-700 hover:text-emerald-900 underline">
+                                        🖨️ ප්‍රකාශය
+                                    </button>
+                                @endif
+                            </td>
                         </tr>
                     @empty
                         <tr>
-                            <td colspan="8" class="p-6 text-center text-slate-500">තවමත් තොග සපයා නොමැත.</td>
+                            <td colspan="7" class="p-6 text-center text-slate-500">තවමත් විකුණුම් වාර්තා නොමැත.</td>
                         </tr>
                     @endforelse
                 </tbody>
@@ -149,6 +176,11 @@
                         <span class="text-slate-600">වත්මන් ශේෂය:</span>
                         <span class="font-bold text-rose-700">Rs {{ \App\Support\Decimal::format($farmer->balance, 2) }}</span>
                     </div>
+                    @if($todayCashClosed && $paymentMethod === 'cash')
+                        <div class="rounded-lg bg-amber-50 border border-amber-200 p-2.5 text-xs text-amber-800 leading-relaxed">
+                            අද දින ({{ now()->toDateString() }}) දෛනික මුදල් පියවීම (Daily Cash Closing) දැනටමත් අවසන් කර ඇති බැවින් <strong>Cash</strong> මගින් ගෙවිය නොහැක. අදම ගෙවීමට <strong>බැංකු (Bank)</strong> හෝ <strong>චෙක්පත් (Cheque)</strong> තෝරන්න.
+                        </div>
+                    @endif
                     <div>
                         <label class="block text-xs font-medium text-slate-700 mb-1">ගෙවන මුදල (Rs) *</label>
                         <input type="number" step="0.01" min="0.01" wire:model="paymentAmount" class="w-full rounded-lg border border-slate-300 p-2 text-sm focus:border-emerald-500 focus:outline-none" required>
@@ -165,11 +197,12 @@
                     <div class="grid grid-cols-2 gap-2">
                         <div>
                             <label class="block text-xs font-medium text-slate-700 mb-1">ගෙවීමේ ක්‍රමය *</label>
-                            <select wire:model="paymentMethod" class="w-full rounded-lg border border-slate-300 p-2 text-sm focus:border-emerald-500 focus:outline-none">
+                            <select wire:model.live="paymentMethod" class="w-full rounded-lg border border-slate-300 p-2 text-sm focus:border-emerald-500 focus:outline-none">
                                 <option value="cash">මුදල් (Cash)</option>
                                 <option value="bank">බැංකු (Bank)</option>
                                 <option value="cheque">චෙක්පත් (Cheque)</option>
                             </select>
+                            @error('paymentMethod') <p class="text-xs text-rose-600 mt-1">{{ $message }}</p> @enderror
                         </div>
                         <div>
                             <label class="block text-xs font-medium text-slate-700 mb-1">Reference / චෙක්පත් #</label>
@@ -193,10 +226,10 @@
     </div>
 
     <!-- Printable Vendor Settlement Slip Modal -->
-    @if($showSlipModal && $slipBatch)
+    @if($showSlipModal && $this->slipSummary)
         <div class="print-modal-wrapper fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
             <div class="print-receipt-card w-full max-w-[380px] rounded-xl bg-white p-5 shadow-2xl space-y-4 max-h-[90vh] overflow-y-auto text-slate-950">
-                <x-vendor-settlement-slip :batch="$slipBatch" />
+                <x-vendor-settlement-slip :summary="$this->slipSummary" />
 
                 <div class="no-print flex gap-2 pt-3 border-t border-slate-200">
                     <button type="button" onclick="window.print()" class="flex-1 rounded-lg bg-slate-800 hover:bg-slate-700 py-2.5 text-xs font-semibold text-white transition">
